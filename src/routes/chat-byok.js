@@ -72,8 +72,15 @@ function scrubProviderError(payload) {
 
 router.post('/api/chat', async (req, res, next) => {
     try {
-        const messages = Array.isArray(req.body.messages) ? req.body.messages : [];
-        const botId = req.body.botId || 'default';
+        // ---- [chat.js] Input check + history cap (normalizeChatMessages, omitted helper) ----
+        // role must be 'user' / 'assistant' and content a string (anything else → 400). Only the last
+        // 40 messages and at most 20,000 chars of history before the current question are kept
+        // (oldest dropped) — this bounds what is sent to the provider with the owner's key.
+        const incoming = normalizeChatMessages(req.body.messages);
+        if (incoming.error) return next(new AppError(incoming.error, 400));
+        const messages = incoming.messages;
+        const botId = typeof req.body.botId === 'string' && req.body.botId ? req.body.botId : 'default';
+        const client = watchClientGone(res); // { gone, signal } — the visitor's page went away (omitted helper)
 
         const BOT_CONFIG = await loadClientsConfig();
         const config = BOT_CONFIG[botId];
@@ -103,7 +110,16 @@ router.post('/api/chat', async (req, res, next) => {
 
         let apiResult;
         const botQueue = provider !== 'ollama' ? getBotQueue(botId) : null;
-        if (botQueue) await botQueue.acquire();
+        if (botQueue) {
+            // A full queue throws QueueFullError (503 with a plain "busy" message). If the visitor's page
+            // goes away while waiting, the seat is returned at once and nothing is sent to the provider.
+            try {
+                await botQueue.acquire(client.signal);
+            } catch (e) {
+                if (client.gone) return;
+                throw e;
+            }
+        }
 
         try {
             // ---- [chat.js] BYOK-Local: no key on the server — relay to the owner's machine ----
