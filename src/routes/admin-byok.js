@@ -14,6 +14,10 @@
  * Surrounding scaffolding (multer banner upload, bot CRUD, member management,
  * super-admin endpoints, etc.) is omitted from the original admin.js.
  *
+ * Audit log (auditLog.record, 2026-11-14): written only on the on-premises editions
+ * (box / internal). bot-ya.app itself does not record it. An entry holds the provider,
+ * the model and who keeps the key ('server' / 'local') — never the key.
+ *
  * Read-only — this file does NOT run as-is. See README.md.
  */
 
@@ -32,6 +36,9 @@ const {
     checkQuota
 } = require('../utils/byokQuota');
 const { isConnectorOnline } = require('../utils/connectorHub');
+const auditLog = require('../db/auditLog');            // 操作履歴（オンプレ版だけ記録・本体は記録しない・キーは残さない）
+const { getEdition } = require('../utils/edition');     // 納品の形（platform / box / …）
+const standardModel = require('../utils/standardModel'); // box: サーバーの標準モデル（BYOK の解除のときの戻り先）
 
 // BYOK キーの保管者（デプロイ切り分け）。'local' = キーをサーバーで一切預からない
 // （bot-ya.app 運用: キー同送 activate を恒久拒否し、オーナー機コネクタ保存の
@@ -133,6 +140,9 @@ router.post('/api/admin/byok/activate', requireAuth, async (req, res, next) => {
         // [BYOK Quota] クリーンスタート（activate-local と共通ヘルパー）
         await resetByokQuotaOnActivate(botId);
 
+        // 操作履歴（箱だけ）: 送り先（プロバイダーとモデル）だけ。キーは残さない
+        await auditLog.record(req, 'byok.on', { botId, target: `${provider} / ${normalizedModel}`, detail: { provider, model: normalizedModel, keyCustody: 'server', ...(bot.byok_enabled ? { reconfigured: true } : {}) } });
+
         // model は正規化済みの保存値を返す（フロントは入力値でなくこれを表示に使う）
         res.json({ success: true, message: "BYOK有効化に成功しました", model: normalizedModel });
     } catch (e) {
@@ -216,6 +226,7 @@ router.post('/api/admin/byok/activate-local', requireAuth, async (req, res, next
             [provider, normalizedModel, botId]
         );
         await resetByokQuotaOnActivate(botId);
+        await auditLog.record(req, 'byok.on', { botId, target: `${provider} / ${normalizedModel}`, detail: { provider, model: normalizedModel, keyCustody: 'local', ...(bot.byok_enabled ? { reconfigured: true } : {}) } });
 
         res.json({ success: true, message: "BYOK（ローカル鍵）有効化に成功しました", model: normalizedModel });
     } catch (e) {
@@ -227,7 +238,7 @@ router.post('/api/admin/byok/deactivate', requireAuth, async (req, res, next) =>
     try {
         const botId = req.botId;
         const bot = await db.get(
-            "SELECT byok_enabled, pre_byok_api_key, pre_byok_provider, pre_byok_model FROM bots WHERE bot_id = ?",
+            "SELECT byok_enabled, pre_byok_api_key, pre_byok_provider, pre_byok_model, ollama_url FROM bots WHERE bot_id = ?",
             [botId]
         );
         if (!bot) return next(new AppError("Bot not found", 404));
@@ -237,6 +248,15 @@ router.post('/api/admin/byok/deactivate', requireAuth, async (req, res, next) =>
             return res.json({ success: true, message: "BYOKは既に無効です" });
         }
 
+        // box（edition.superServerAi）: サーバーのモデルは箱に 1 つ＝戻り先は「有効化の直前のモデル」でなく今の標準
+        // （BYOK の間に super が標準を替えた・古いモデルを削除したあとでも、動くモデルへ戻る。店主は自分で直せない）。
+        // サーバーの Ollama を向く Ollama 直結のボットだけ（別の Ollama を設定したボットは直前の値のまま）。
+        let restoreModel = bot.pre_byok_model;
+        if (getEdition().superServerAi && bot.pre_byok_provider === 'ollama'
+            && standardModel.normalizeBase(bot.ollama_url || standardModel.serverBaseUrl()) === standardModel.normalizeBase(standardModel.serverBaseUrl())) {
+            restoreModel = (await standardModel.getStandard()).model;
+        }
+
         // byok_enabled=1 なら activate を経由している → pre_byok_* を NULL/空文字含めそのまま復元。
         // 旧コードは pre_byok_api_key を falsy 判定して provider/model まで空クリアしていた
         // （Free ユーザーの初期 api_key='' で誤動作するバグ）。activate 直前の状態に戻すのが正。
@@ -244,8 +264,9 @@ router.post('/api/admin/byok/deactivate', requireAuth, async (req, res, next) =>
         // byok_mode も 'server' へ戻す（local の残骸が次回 server activate の挙動に影響しないように）
         await db.run(
             "UPDATE bots SET api_key = ?, provider = ?, model = ?, byok_enabled = 0, byok_mode = 'server', pre_byok_api_key = NULL, pre_byok_provider = NULL, pre_byok_model = NULL, ai_source = CASE WHEN ai_source = 'byok' THEN 'platform' ELSE ai_source END WHERE bot_id = ?",
-            [bot.pre_byok_api_key, bot.pre_byok_provider, bot.pre_byok_model, botId]
+            [bot.pre_byok_api_key, bot.pre_byok_provider, restoreModel, botId]
         );
+        await auditLog.record(req, 'byok.off', { botId });
         res.json({ success: true, message: "BYOKを無効化しました" });
     } catch (e) {
         next(e);

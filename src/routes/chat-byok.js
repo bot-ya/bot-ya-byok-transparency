@@ -16,6 +16,10 @@
  *   5. Post-response usage increment (fire-and-forget) + over-limit email notification.
  *      For BYOK-Local the connector reports usage in the relay's end frame, so quota
  *      tracking works identically without the key ever touching the server.
+ *   6. "Consult" (bot-to-bot, 2026-11-26): a bot may register ONE partner bot. For a streaming
+ *      reply the owner's provider can be called twice for one question (pass 1 decides whether
+ *      to consult, pass 2 words the partner's answer) — both passes use the same key path shown
+ *      here and both are counted. No key is ever passed between bots. See the note at the end.
  *
  * Omitted from the original chat.js:
  *   - origin allowlist / domain check
@@ -245,5 +249,50 @@ router.post('/api/chat', async (req, res, next) => {
         next(e);
     }
 });
+
+/*
+ * ---- [chat.js] Streaming replies + "consult" (bot-to-bot, 2026-11-26) ----
+ *
+ * The handler above shows the non-streaming call. Streaming replies use the stream variants of
+ * the same adapters with the same key handling (decrypt → provider, or the BYOK-Local relay).
+ *
+ * A bot owner may register ONE partner bot and a one-line description of what the partner knows.
+ * Today only another bot of the SAME owner can be registered. For a streaming reply:
+ *
+ *   pass 1  The owner's provider is called as usual; a short layer appended to the system prompt
+ *           asks the model to state on its first line whether this question should go to the partner.
+ *           If not, pass 1 simply is the reply (no extra call).
+ *   consult If yes, pass 1 is stopped and the visitor's CURRENT question (one message, no history)
+ *           is sent to the partner bot's /api/chat inside this server (127.0.0.1, marked with a
+ *           per-process random token; the partner re-checks that the asking bot registered it).
+ *           The partner answers with ITS OWN AI source. If the partner is a BYOK bot, the partner's
+ *           key is used and counted against the partner's quota, exactly as for a visitor's question.
+ *           No key and no credential is passed from one bot to the other. The partner never consults
+ *           a third bot (depth 1).
+ *   pass 2  The owner's provider is called once more, with the partner's answer appended to the
+ *           system prompt, and that reply is streamed to the visitor.
+ *
+ * So the owner's key is used for at most two provider calls per question. Both are counted:
+ */
+//                    streamResult.stream = viaConsult(streamResult.stream, async (sp) => {
+//                        const again = await adapter.stream(apiKey, model, outboundMessages, sp); // pass 2 (sp = base prompt + partner's answer)
+//                        if (again.status !== 200) throw new Error(`consult second pass upstream status ${again.status}`);
+//                        consultMetas.push(again.meta);
+//                        return again.stream;
+//                    });
+//                    ...
+//                    if (byokQuotaApplies) {
+//                        const tokens = extractTokenUsage(provider, streamResult.meta?.raw)
+//                            + consultMetas.reduce((sum, m) => sum + extractTokenUsage(provider, m && m.raw), 0);
+//                        incrementUsage(botId, tokens).then(result => {
+//                            if (result.dailyCrossed) notifyQuotaThreshold(botId, 'daily', result.dailyCrossed, result.state);
+//                            if (result.monthlyCrossed) notifyQuotaThreshold(botId, 'monthly', result.monthlyCrossed, result.state);
+//                        }).catch(e => console.error('[BYOK Quota] increment error:', e.message));
+//                    }
+/*
+ * The pre-request quota check (checkQuota above) runs once per visitor question, before pass 1.
+ * The consult layer and the internal request are in src/utils/consult.js and src/utils/prompt.js
+ * (not mirrored: they contain no key handling). Bots without a registered partner are unaffected.
+ */
 
 module.exports = router;
