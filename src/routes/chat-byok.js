@@ -302,6 +302,14 @@ router.post('/api/chat', async (req, res, next) => {
  * only if that bot is publicly listed), then the partner's answer text exactly as it is handed to
  * pass 2 — and the chat page shows them as a small exchange above the reply. These events are
  * display only: they add no provider call and no extra usage, and they carry no key or credential.
+ *
+ * On the avatar page (same switch, since 2026-11-28) the first `relay` event additionally carries
+ * what the page needs to show the partner in a small window and let it say the first sentence of
+ * its answer in its own voice: the partner's 3D model URL and display tuning (only when both bots
+ * belong to the SAME owner), the partner's text-to-speech voice id and speed, and whether the
+ * partner has a public avatar page (the target of the "talk" link). That sentence is synthesized
+ * by the server's own text-to-speech engine through the existing public endpoint. Again display
+ * only: no provider call, no extra usage, no key or credential.
  */
 
 module.exports = router;
