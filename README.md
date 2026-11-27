@@ -6,8 +6,8 @@
 
 |  |  |
 |---|---|
-| **最終同期日** | 2026-11-27 |
-| **同期元 commit** | `604a7cdbdd8422da97f05d7ff09db743b4aa99d5` |
+| **最終同期日** | 2026-11-28 |
+| **同期元 commit** | `2bf956fef9eede8b7f8e4af28d0ca933ed1ba593` |
 | **ステータス** | Read-only mirror |
 | **ライセンス** | [MIT](./LICENSE) |
 
@@ -65,7 +65,7 @@ bot-ya のプロダクト本体は別の関心事として事業のために保�
 | `src/utils/crypto.js` | API キー保存用の AES-256-GCM（認証付き暗号化）encrypt / decrypt。GCM 移行前の旧 CBC 暗号文は読み取りのみ後方互換 |
 | `src/utils/byokQuota.js` | JST 区切りの日次 / 月次トークン使用量追跡、80% 予告 / 100% 到達の段階メール通知トリガー |
 | `src/routes/admin-byok.js` | 管理画面 API: activate / deactivate / status / usage / limits / reset-counter。操作履歴の記録（オンプレ版だけ・プロバイダーとモデルと保管者の種類だけ・キーは残さない） |
-| `src/routes/chat-byok.js` | `/api/chat` の BYOK 経路抜粋（quota チェック → decrypt → プロバイダー呼び出し → 使用量加算）。末尾に「相談できるボット」（ボットが自分のほかのボットに 1 回聞いて答える機能・2026-11-26）の注記＝1 つの質問でプロバイダーを呼ぶのは最大 2 回・どちらも使用量に数える・ボットの間でキーは渡さない |
+| `src/routes/chat-byok.js` | `/api/chat` の BYOK 経路抜粋（quota チェック → decrypt → プロバイダー呼び出し → 使用量加算）。末尾に「相談できるボット」（ボットがほかのボット＝自分のボットか、相談を受け付けている公開中のボットに 1 回聞いて答える機能・2026-11-26〜）の注記＝1 つの質問でプロバイダーを呼ぶのは最大 2 回・どちらも使用量に数える・ボットの間でキーは渡さない・相談のやり取りを画面に見せる設定（2026-11-28）は表示だけ＝呼び出しも使用量も増えない |
 | `src/routes/line-byok.js` | LINE webhook の BYOK 経路抜粋（web チャットと同じ財布を共有） |
 | `src/utils/connectorHub-cloud.js` | **BYOK-Local**: サーバーがコネクタへ送る意味論スキーマの抜粋（URL/ヘッダー/キーを表現するフィールドが存在しないこと） |
 | `connector/bot-ya-connector.js` | **BYOK-Local**: 配布している「接続アプリ」の完全なソース（本体からそのままコピー）。キーの受け口（write-only・Origin 固定）・ローカル保存・プロバイダー固定表・レート天井のすべてがここで読める |

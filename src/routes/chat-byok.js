@@ -257,7 +257,9 @@ router.post('/api/chat', async (req, res, next) => {
  * the same adapters with the same key handling (decrypt → provider, or the BYOK-Local relay).
  *
  * A bot owner may register ONE partner bot and a one-line description of what the partner knows.
- * Today only another bot of the SAME owner can be registered. For a streaming reply:
+ * The partner is either another bot of the SAME owner, or (since 2026-11-27) another owner's bot
+ * that is publicly listed in the directory AND whose owner switched on "accept consults from
+ * other bots" (off by default; switching it off stops consults at once). For a streaming reply:
  *
  *   pass 1  The owner's provider is called as usual; a short layer appended to the system prompt
  *           asks the model to state on its first line whether this question should go to the partner.
@@ -293,6 +295,13 @@ router.post('/api/chat', async (req, res, next) => {
  * The pre-request quota check (checkQuota above) runs once per visitor question, before pass 1.
  * The consult layer and the internal request are in src/utils/consult.js and src/utils/prompt.js
  * (not mirrored: they contain no key handling). Bots without a registered partner are unaffected.
+ *
+ * Showing the exchange ("relay", 2026-11-28, bot-ya.app only, off by default per bot): when the
+ * asking bot's owner switches on "show the consultation", the same reply stream also carries
+ * `relay` events — the partner's name and icon when the consult starts (and the partner's bot id
+ * only if that bot is publicly listed), then the partner's answer text exactly as it is handed to
+ * pass 2 — and the chat page shows them as a small exchange above the reply. These events are
+ * display only: they add no provider call and no extra usage, and they carry no key or credential.
  */
 
 module.exports = router;
