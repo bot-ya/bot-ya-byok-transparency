@@ -310,6 +310,22 @@ router.post('/api/chat', async (req, res, next) => {
  * partner has a public avatar page (the target of the "talk" link). That sentence is synthesized
  * by the server's own text-to-speech engine through the existing public endpoint. Again display
  * only: no provider call, no extra usage, no key or credential.
+ *
+ * A spoken line before the consult (avatar page, since 2026-11-29, with or without the switch):
+ * the `status` event that announces the consult also carries one short sentence for the asking
+ * bot to say aloud ("I'll ask <partner>."). The sentence is picked from a fixed list on the
+ * server; no AI writes it. No provider call, no usage.
+ *
+ * The partner says the whole answer (avatar page, same switch, since 2026-11-29): when the avatar
+ * page asks for it (`partnerSpeaks: true` in the request) and the partner's answer arrived, pass 2
+ * is NOT run. The `relay` answer event carries `full: true`, the page reads the partner's whole
+ * answer in the partner's voice, and the asking bot's own reply is one closing sentence from a
+ * fixed list on the server. So for such a question the owner's key is used for ONE provider call
+ * (pass 1, stopped right after its first line) instead of two. Its usage is counted when the
+ * provider reports it (a stream stopped early may report none — the same as pass 1 of any
+ * consult). The partner side is unchanged (its own AI source, its own quota). If the partner's
+ * answer did not arrive, pass 2 runs as before. The conversation log of the asking bot keeps the
+ * partner's answer followed by the closing sentence.
  */
 
 module.exports = router;
