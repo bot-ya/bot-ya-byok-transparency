@@ -47,18 +47,35 @@ function buildCloudChatPayload(provider, model, messages, systemPrompt, options)
 // 設定を配る自動更新はしない（侵害されたサーバーがコネクタの挙動を書き換えられない、
 // という BYOK-Local の構造保証を守る）。更新は常にオーナー自身の再ダウンロード。
 const SPEED_PRIORITY_GEMINI3_MIN_VERSION = '1.2.0';
+// 同じ形の 2 つ目（2026-12-01）: 1.2.0 のコネクタは、3 系以降の Pro 以外に thinkingLevel 'minimal' を送る。
+// gemini-3.8-flash と Gemini 4（gemini-4-*）は minimal を受け付けない（公式の表＝low から）。
+// 新しい世代（3.7 以降・4 以降）に low を送るのは 1.3.0 のコネクタから（コネクタの speedThinkingConfig を
+// その形にそろえてから版を上げる）。それより古いコネクタには speedPriority を渡さない。
+// Pro は 1.2.0 でも low を送るので落とさない。サーバーがここで変えられるのは「options から
+// speedPriority を外す」ことだけ＝宛先・ヘッダー・キーには触れない（スキーマは上のとおり）。
+const SPEED_PRIORITY_LOW_ONLY_MIN_VERSION = '1.3.0';
+// この (provider, model) の組で speedPriority を渡してよいコネクタの最小の版。
+// null＝版を問わない（Gemini 以外・2.x・版の読めない型番）。
+function speedPriorityMinVersion(provider, model) {
+    if (provider !== 'google') return null;
+    const gen = /^gemini-(\d+)(?:\.(\d+))?/.exec(String(model || '').trim());
+    if (!gen) return null;
+    const major = parseInt(gen[1], 10);
+    const minor = gen[2] ? parseInt(gen[2], 10) : 0;
+    if (major < 3) return null;
+    const lowOnly = (major >= 4 || minor >= 7) && !/pro/i.test(String(model));
+    return lowOnly ? SPEED_PRIORITY_LOW_ONLY_MIN_VERSION : SPEED_PRIORITY_GEMINI3_MIN_VERSION;
+}
 function shouldSuppressSpeedPriority(version, provider, model) {
-    if (provider !== 'google') return false;
-    const gen = /^gemini-(\d+)/.exec(String(model || '').trim());
-    if (!gen || parseInt(gen[1], 10) < 3) return false;
-    return !versionAtLeast(version, SPEED_PRIORITY_GEMINI3_MIN_VERSION);
+    const min = speedPriorityMinVersion(provider, model);
+    return !!min && !versionAtLeast(version, min);
 }
 function gateCloudOptions(ownerId, provider, model, options) {
     const opts = options || {};
     if (!opts.speedPriority) return opts;
     const version = getConnectorVersion(ownerId);
     if (!shouldSuppressSpeedPriority(version, provider, model)) return opts;
-    console.log(`[connectorHub] speedPriority suppressed: connector ${version || 'legacy'} < ${SPEED_PRIORITY_GEMINI3_MIN_VERSION} for ${model} (owner=${ownerId})`);
+    console.log(`[connectorHub] speedPriority suppressed: connector ${version || 'legacy'} < ${speedPriorityMinVersion(provider, model)} for ${model} (owner=${ownerId})`);
     const gated = { ...opts };
     delete gated.speedPriority;
     return gated;
