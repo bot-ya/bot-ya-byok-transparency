@@ -16,6 +16,8 @@
  *   5. Post-response usage increment (fire-and-forget) + over-limit email notification.
  *      For BYOK-Local the connector reports usage in the relay's end frame, so quota
  *      tracking works identically without the key ever touching the server.
+ *      A streaming reply that is cut midway (the visitor's page went away, or a consulting bot
+ *      stopped waiting) is counted too, by an estimate (2026-12-11) — see the note at the end.
  *   6. "Consult" (bot-to-bot, 2026-11-26): a bot may register ONE partner bot. For a streaming
  *      reply the owner's provider can be called twice for one question (pass 1 decides whether
  *      to consult, pass 2 words the partner's answer) — both passes use the same key path shown
@@ -97,6 +99,9 @@ router.post('/api/chat', async (req, res, next) => {
         // Only the settings of the bots involved are read — this bot and, for a consult request,
         // the asking bot — not every bot's (since 2026-12-10).
         const BOT_CONFIG = await loadClientsConfig(consultFrom ? [botId, consultFrom] : [botId]);
+        // BOT_CONFIG is an object without a prototype (since 2026-12-11): a botId such as "__proto__"
+        // or "constructor" is simply "not found" (before, it picked up an inherited property and the
+        // request ended in a 500 instead of this 404 — no provider was called either way).
         const config = BOT_CONFIG[botId];
         if (!config) return next(new AppError("Bot ID not found.", 404));
 
@@ -381,6 +386,61 @@ router.post('/api/chat', async (req, res, next) => {
  * added instead. The partner side is unchanged (its own AI source, its own quota). If the partner's
  * answer did not arrive, pass 2 runs as before. The conversation log of the asking bot keeps the
  * partner's answer followed by the closing sentence.
+ */
+
+/*
+ * ---- [chat.js] A streaming reply that is cut midway is counted too (since 2026-12-11) ----
+ *
+ * When the visitor's page goes away in the middle of a streaming reply — or, for a consult, when the
+ * asking bot stops waiting for its partner (its visitor left, the consult timed out, the answer grew
+ * too long) — the server stops reading the provider's stream. Providers usually report usage at the
+ * end of a stream, so for such a reply no usage arrives. Until 2026-12-11 nothing was counted then,
+ * although the provider did process (and bill) the whole input and the output produced so far.
+ *
+ * Now the server adds, once per question, for every provider call that was started: the reported
+ * usage when it did arrive, otherwise the input size estimated from the character count
+ * (estimatePromptTokens in src/utils/byokQuota.js — one token per character, on the high side on
+ * purpose: the limit is the owner's safety valve), plus the number of characters already sent.
+ */
+//        let cutCounted = false;
+//        const countCutStream = (sentChars, firstMeta) => {
+//            if (!byokQuotaApplies || cutCounted) return;
+//            cutCounted = true;
+//            const promptEstimate = estimatePromptTokens(SYSTEM_PROMPT, outboundMessages);
+//            let tokens = 0;
+//            let missing = false;
+//            for (const meta of [firstMeta].concat(consultMetas)) { // pass 1, and pass 2 if it was started
+//                const real = extractTokenUsage(provider, meta && meta.raw);
+//                if (real > 0) tokens += real;
+//                else { tokens += promptEstimate; missing = true; }
+//            }
+//            if (missing) tokens += Math.max(0, sentChars || 0);
+//            incrementUsage(botId, tokens).then(result => {
+//                if (result.dailyCrossed) notifyQuotaThreshold(botId, 'daily', result.dailyCrossed, result.state);
+//                if (result.monthlyCrossed) notifyQuotaThreshold(botId, 'monthly', result.monthlyCrossed, result.state);
+//            }).catch(e => console.error('[BYOK Quota] increment error:', e.message));
+//        };
+//        ...
+//                    let fullText = "";
+//                    try {
+//                        for await (const chunk of streamResult.stream) {
+//                            if (client.gone) break; // the visitor's page went away: stop writing, stop the provider's stream
+//                            res.write(`data: ${JSON.stringify({ chunk })}\n\n`);
+//                            fullText += chunk;
+//                        }
+//                        if (client.gone) countCutStream(fullText.length, streamResult.meta);
+//                        if (client.gone) return;
+//                        ...
+//                    } catch (e) {
+//                        if (client.gone) countCutStream(fullText.length, streamResult.meta); // e.g. left while waiting for the partner
+//                        if (client.gone) return;
+//                        ...
+//                    }
+/*
+ * A consult request to a partner bot is an ordinary /api/chat request inside this server. So when
+ * the asking side cuts it, a BYOK partner's usage is counted in the same way (before, a partner's
+ * key could be used for a cut answer without anything being counted against the partner's limit).
+ * The local model (Ollama) and BYOM have no usage to count and are unchanged.
  */
 
 module.exports = router;

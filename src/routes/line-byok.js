@@ -3,7 +3,9 @@
  *
  * Shows BYOK-related code paths in the LINE Messaging API webhook only:
  *   1. Webhook handler — LINE credentials decrypt (encrypted at rest, same crypto
- *      module as BYOK keys) + free plan exemption + pre-request quota check
+ *      module as BYOK keys) + free plan exemption + pre-request quota check.
+ *      A bot whose stored LINE credentials cannot be decrypted is re-checked at most once
+ *      every 10 seconds (2026-12-11); in between nothing is read, logged or processed.
  *   2. getAIResponse() — shared AI source resolution (resolveAiRouting, same as
  *      web chat) → decrypt → provider API call. BYOK-Local (byok_mode='local')
  *      relays to the owner's connector instead — no key on the server (same as web chat)
@@ -149,16 +151,41 @@ async function replyToLine(replyToken, text, channelToken) {
 // Webhook handler — BYOK-relevant excerpt
 // =========================================
 
+// Stored LINE credentials that cannot be decrypted (for example after ENCRYPTION_KEY was replaced):
+// crypto.js throws (fail-secure — see README "復号失敗時は throw する"), so the signature of the request
+// cannot be checked and nothing is processed. Until 2026-12-11 every request to such a webhook —
+// signed or not — caused a database read, a decryption attempt and an error line. Now the failure is
+// remembered in memory for 10 seconds per bot: in between, the server answers 200 and does nothing
+// else. After 10 seconds it tries once more, so a bot whose owner re-saved the LINE settings works
+// again within 10 seconds.
+const DECRYPT_RETRY_MS = 10 * 1000;
+const decryptFailedAt = new Map(); // botId → time of the last failed decryption (memory only)
+function credentialsBroken(botId, now = Date.now()) {
+    const at = decryptFailedAt.get(String(botId));
+    return at !== undefined && now - at < DECRYPT_RETRY_MS;
+}
+
 router.post('/api/line/webhook/:botId', async (req, res) => {
     const { botId } = req.params;
+
+    if (credentialsBroken(botId)) return res.status(200).end(); // known to be undecryptable: do not try again yet
 
     const bot = await db.get('SELECT line_channel_token, line_channel_secret FROM bots WHERE bot_id = ?', [botId]);
     if (!bot || !bot.line_channel_token || !bot.line_channel_secret) return res.status(404).end();
 
     // LINE credentials are encrypted at rest (same crypto module as BYOK keys).
     // Decrypt before signature verification / replying.
-    const channelToken = decrypt(bot.line_channel_token);
-    const channelSecret = decrypt(bot.line_channel_secret);
+    let channelToken;
+    let channelSecret;
+    try {
+        channelToken = decrypt(bot.line_channel_token);
+        channelSecret = decrypt(bot.line_channel_secret);
+    } catch (e) {
+        decryptFailedAt.set(String(botId), Date.now());
+        console.error(`[LINE] Bot ${botId} webhook error:`, e.message); // the message is the fixed text thrown by crypto.js
+        return res.status(200).end();
+    }
+    decryptFailedAt.delete(String(botId));
     // HMAC-SHA256 signature verification with channelSecret (timing-safe compare,
     // fail-closed on missing/invalid signature) — internals omitted, see line.js
 
