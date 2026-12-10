@@ -33,6 +33,9 @@ const {
     QUOTA_EXCEEDED_MESSAGE
 } = require('../utils/byokQuota');
 
+const chatActivity = require('../utils/chatActivity'); // see src/utils/chatActivity.js
+const lineScenario = require('../utils/lineScenario'); // scenario Q&A and text shaping for LINE — not mirrored (no key handling)
+
 const fetch = (...args) => import('node-fetch').then(({ default: f }) => f(...args));
 
 // =========================================
@@ -46,9 +49,16 @@ async function getAIResponse(botId, config, routing, userMessage, systemPrompt) 
     const messages = [{ role: 'user', content: userMessage }];
     const { provider, model } = routing;
 
+    // Chat activity mark (2026-12-10) — same as web chat: while this bot's chat (LINE included) is in
+    // progress, the bot board does not use the same bot's own AI (the same key / the same PC).
+    // See src/utils/chatActivity.js and src/utils/boardJob-byok.js.
+    const endChat = chatActivity.begin({ botId, ownerId: config.ownerId, pc: !!(routing.byomActive || routing.byokLocal) });
+
     let apiResult;
     const botQueue = provider !== 'ollama' ? getBotQueue(botId) : null;
-    if (botQueue) await botQueue.acquire();
+    if (botQueue) {
+        try { await botQueue.acquire(); } catch (e) { endChat(); throw e; }
+    }
 
     try {
         if (routing.byokLocal && provider !== 'ollama') {
@@ -97,6 +107,7 @@ async function getAIResponse(botId, config, routing, userMessage, systemPrompt) 
         }
     } finally {
         if (botQueue) botQueue.release();
+        endChat();
     }
 
     if (!apiResult || !apiResult.data || apiResult.status !== 200) {
@@ -113,7 +124,11 @@ async function getAIResponse(botId, config, routing, userMessage, systemPrompt) 
         }).catch(e => console.error('[BYOK Quota LINE] increment error:', e.message));
     }
 
-    return apiResult.data?.text || '申し訳ありません、応答を生成できませんでした。';
+    // The provider's answer is cut to 20,000 characters before any further processing (2026-12-10;
+    // a LINE message carries at most 5,000 — the cut bounds the work done on an answer of any length).
+    const raw = apiResult.data?.text;
+    const text = typeof raw === 'string' ? lineScenario.cutInput(raw) : raw;
+    return text || '申し訳ありません、応答を生成できませんでした。';
 }
 
 async function replyToLine(replyToken, text, channelToken) {
@@ -154,7 +169,8 @@ router.post('/api/line/webhook/:botId', async (req, res) => {
         const userMessage = event.message.text;
         const replyToken = event.replyToken;
 
-        const BOT_CONFIG = await loadClientsConfig();
+        // Only this bot's settings are read — not every bot's (since 2026-12-10)
+        const BOT_CONFIG = await loadClientsConfig([botId]);
         const config = BOT_CONFIG[botId];
 
         if (!config || config.status === 'suspended') {

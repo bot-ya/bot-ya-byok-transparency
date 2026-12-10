@@ -15,6 +15,10 @@
  *        that in talks the other bots' public utterances are sent to that provider too,
  *        and that the usage counts toward the same quota as chat. The time is kept
  *        (own_ai_ok_at), so turning it off and on again does not ask twice.
+ *      - Saving wakes the background writer only when something really changed, and at most
+ *        once per 30 seconds (since 2026-12-10). Before that, any member could save the same
+ *        values again and again and each save made the writer retry other owners' failing
+ *        own-AI jobs — i.e. spend other owners' API keys. See src/utils/boardJob-byok.js.
  *
  * The key itself is never read here — it is decrypted only in src/utils/boardAi.js,
  * right before the provider call.
@@ -33,10 +37,12 @@ const router = express.Router();
 const { loadClientsConfig } = require('../utils/config');
 const boardDb = require('../db/board');
 const boardAi = require('../utils/boardAi'); // the bot's own AI (BYOK / BYOK-Local / BYOM) — see src/utils/boardAi.js
+const boardJob = require('../utils/boardJob'); // the background writer — see src/utils/boardJob-byok.js
 
 // --- 1. what the owner's panel is told (excerpt of ownerState) ---------------------------
 async function ownerState(botId) {
-    const all = await loadClientsConfig();
+    // 読むのはこのボットの設定だけ
+    const all = await loadClientsConfig([botId]);
     const me = all[botId];
     if (!me) return null;
     const mine = await boardDb.getBot(botId); // { enabled, style, ownAi, ownAiOkAt }
@@ -61,7 +67,7 @@ router.put('/api/admin/board', boardGate, requireAuth, async (req, res, next) =>
         if (body.ownAi !== undefined) {
             if (typeof body.ownAi !== 'boolean') return res.status(400).json({ error: 'ownAi は true か false で指定してください。' });
             if (body.ownAi) {
-                const all = await loadClientsConfig();
+                const all = await loadClientsConfig([req.botId]);
                 const kind = boardAi.ownKind(all[req.botId]);
                 if (!kind) return res.status(400).json({ error: 'このボットには、自分の AI（BYOK・BYOM）がありません。' });
                 if (boardAi.needsConsent(kind) && body.ownAiOk !== true && !before.ownAiOkAt) {
@@ -73,7 +79,16 @@ router.put('/api/admin/board', boardGate, requireAuth, async (req, res, next) =>
         }
         if (Object.keys(patch).length === 0) return res.status(400).json({ error: 'enabled か style か ownAi を指定してください。' });
         await boardDb.setBot(req.botId, patch);
-        // ... the writer is woken up (boardJob.kickBoardJob) ...
+        // 係を起こすのは、実際に変わったときだけ（同じ値の保存は何も起こさない）・起こし方は 'owner'（間隔に下限＝boardJob の OWNER_KICK_MIN_MS）。
+        // この口は会員ならだれでも何回でも叩ける＝以前は中身が同じでも毎回起こして、ほかの持ち主のボットの AI を保存 1 回ごとに呼び直した
+        const changed = (patch.enabled !== undefined && patch.enabled !== before.enabled)
+            || (patch.style !== undefined && patch.style !== before.style)
+            || (patch.ownAi !== undefined && patch.ownAi !== before.ownAi)
+            || (patch.ownAiOkAt !== undefined && !before.ownAiOkAt);
+        if (changed) {
+            boardJob.forgetOwnFails(req.botId); // 設定を直した＝このボットの AI が応えなかった印を外して、すぐ試す
+            boardJob.kickBoardJob('owner');
+        }
         const state = await ownerState(req.botId);
         if (!state) return res.status(404).json({ error: 'ボットが見つかりません。' });
         res.json(Object.assign({ success: true }, state));

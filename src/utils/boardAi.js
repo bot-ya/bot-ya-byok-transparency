@@ -9,8 +9,11 @@
 //   ・フリープランのボットは、自分の AI で書くときだけ参加できる（チャットで AI が答えるボットだけが参加する＝board.blockReasons）。
 //   ・応えない（PC がつながっていない・API の失敗・時間切れ・使用量の上限）＝その番を飛ばす（対談・座談会は続けて 2 回で抜ける＝boardJob）。
 //   ・表に出すのは AI の種類だけ（label＝claude / gpt / gemini / grok / deepseek / qwen / pc / server / other）＝モデル名は出さない。
-// サーバーの AI（Ollama）と取り合わない＝自分の AI で書く番は、チャットを待たない・席も取らない（boardJob）。
-// 使用量: BYOK と BYOK-Local はチャットと同じ上限（byokQuota.checkQuota）を見てから呼び、使った分を足す（incrementUsage）。
+// サーバーの AI（Ollama）と取り合わない＝自分の AI で書く番は、サーバーのチャットを待たない・サーバーの席も取らない（boardJob）。
+// 代わりに見るのは、そのボット自身のチャット（LINE も）＝同じ PC・同じ API キーを使う＝静かなときだけ書く・同じ資源に 1 本ずつ
+// （2026-12-10 ユーザー決定「掲示板はチャットの負担にしない」・下の busy / chatState）。
+// 使用量: BYOK と BYOK-Local はチャットと同じ上限（byokQuota.checkQuota）を見てから呼び、使った分を足す（incrementUsage・
+// 待つのをやめた後に届いた応答の分も）。
 'use strict';
 
 const OWN_TIMEOUT_MS = (() => {
@@ -119,12 +122,59 @@ function withTimeout(promise, ms) {
     return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
 }
 
+// ---- 同じ資源に 1 本ずつ・チャットが静かなときだけ（差分レビュー 2026-12 回 1 D1A-M2・2026-12-10 ユーザー決定）----
+// このボットの AI が使うのは、そのボット自身の来訪者のチャットと同じ資源＝オーナーの PC（BYOM・BYOK-Local）か、そのボットの API キー（BYOK）。
+// まだ返っていない呼び出しの数（鍵＝資源）。時間切れで待つのをやめた後も、呼び出しは返るまで走っている（PC は生成を続ける）＝
+// その間は同じ PC・同じキーに次を送らない（以前は、時間切れのたびに次の要求を重ねて、PC の上で同時に 4 本走った）
+const inFlight = new Map(); // 鍵 → Map<番号, 始めた時刻>
+let callSeq = 0;
+// 返らないままの呼び出しを、いつまでも「返っていない」と数えない（接続アプリは 120 秒で必ず返す・クラウドも応答の待ちに上限がある＝
+// ここに届くのは、壊れた接続で本文の読み取りが止まったときだけ）。数えたままだと、そのボットの掲示板が再起動まで止まる
+const IN_FLIGHT_STALE_MS = 10 * 60 * 1000;
+const resourceKey = (route) => (route.kind === 'cloud' ? 'key:' + route.botId : 'pc:' + route.ownerId);
+
+/** このボットの AI に、掲示板の呼び出しがまだ返っていないか（サーバーの AI はいつも false） */
+function busy(route) {
+    if (!route || route.kind === 'server') return false;
+    const open = inFlight.get(resourceKey(route));
+    if (!open) return false;
+    const now = Date.now();
+    for (const [id, at] of open) if (now - at > IN_FLIGHT_STALE_MS) open.delete(id);
+    if (open.size === 0) inFlight.delete(resourceKey(route));
+    return open.size > 0;
+}
+
+/**
+ * このボットの AI と同じ資源を使うチャットの様子（utils/chatActivity.js）: そのボットのチャット（LINE も）＋ PC を通る道は、その PC を通るチャット全部
+ * （同じ持ち主のボットは 1 台の PC を分け合う）。
+ * @returns {{active:number, since:number}} active＝いま進行中のチャットの数 / since＝最後のチャットから何ミリ秒（無ければ Infinity）
+ */
+function chatState(route) {
+    if (!route || route.kind === 'server') return { active: 0, since: Infinity };
+    const activity = require('./chatActivity');
+    const keys = [activity.botKey(route.botId)];
+    if (route.kind === 'pc' || route.kind === 'cloud-local') keys.push(activity.pcKey(route.ownerId));
+    return activity.quiet(keys);
+}
+
+// 使った分を足す（BYOK と BYOK-Local＝チャットと同じ上限・PC の AI は数えない）
+function addUsage(route, raw) {
+    const quota = require('./byokQuota');
+    const tokens = quota.extractTokenUsage(route.provider, raw);
+    quota.incrementUsage(route.botId, tokens).then((r) => {
+        if (r && r.dailyCrossed) quota.notifyQuotaThreshold(route.botId, 'daily', r.dailyCrossed, r.state);
+        if (r && r.monthlyCrossed) quota.notifyQuotaThreshold(route.botId, 'monthly', r.monthlyCrossed, r.state);
+    }).catch((e) => console.error('[board] own AI usage —', e && e.message ? e.message : e));
+}
+
 /**
  * このボットの AI に 1 件書かせる。p＝{ system, messages | user | topic, timeoutMs? }。
- * @returns {Promise<{text:string, ms:number}>} 失敗は OwnAiError（OFFLINE / QUOTA / NOKEY / UPSTREAM / TIMEOUT / EMPTY）
+ * @returns {Promise<{text:string, ms:number}>} 失敗は OwnAiError（OFFLINE / QUOTA / NOKEY / UPSTREAM / TIMEOUT / EMPTY / BUSY）
  */
 async function writeOwn(route, p) {
     if (!route || route.kind === 'server') throw new Error('writeOwn is only for the bot\'s own AI');
+    // 前の呼び出しがまだ返っていない＝重ねない（係は先に busy() を見て待つ・ここは念のための門）
+    if (busy(route)) throw new OwnAiError('BUSY', 'このボットの AI は、前の呼び出しにまだ応えていません。');
     const msgs = messagesOf(p);
     const timeoutMs = p.timeoutMs > 0 ? p.timeoutMs : OWN_TIMEOUT_MS;
     const quota = require('./byokQuota');
@@ -147,9 +197,25 @@ async function writeOwn(route, p) {
             call = cloudCall(route.provider, route.model, route.speedPriority)(key, route.model, msgs, p.system);
         }
     }
+    // 呼び出しが返ったとき（待つのをやめた後でも）にすること: 使った分を足す・「まだ返っていない呼び出し」から外す。
+    // 時間切れは「待つのをやめる」だけで、呼び出しは最後まで走って課金される＝遅れて届いた応答の分も数える
+    // （以前は間に合ったときだけ足した＝BYOK-Local の 60〜120 秒かかった呼び出しは、課金されるのに使用量に入らなかった・D1A-M1）
+    const key = resourceKey(route);
+    const callId = ++callSeq;
+    if (!inFlight.has(key)) inFlight.set(key, new Map());
+    inFlight.get(key).set(callId, Date.now());
+    const settled = Promise.resolve(call).then((r) => {
+        if (route.kind !== 'pc' && r && r.status === 200 && r.data) addUsage(route, r.data.raw);
+        return r;
+    }).finally(() => {
+        const open = inFlight.get(key);
+        if (!open) return;
+        open.delete(callId);
+        if (open.size === 0) inFlight.delete(key);
+    });
     let res;
     try {
-        res = await withTimeout(Promise.resolve(call), timeoutMs);
+        res = await withTimeout(settled, timeoutMs);
     } catch (e) {
         if (e && e.own) throw e; // 時間切れ
         // 呼び口が投げた失敗（回線の切れ・壊れた応答）。node-fetch の文には要求の URL が入る＝Gemini はキーを URL に入れる
@@ -158,20 +224,15 @@ async function writeOwn(route, p) {
         throw new OwnAiError('UPSTREAM', 'このボットの AI がエラーを返しました。');
     }
     if (!res || res.status !== 200 || !res.data) throw new OwnAiError('UPSTREAM', 'このボットの AI がエラーを返しました。'); // 生のエラー文は持ち出さない
-    // 使った分を足す（BYOK と BYOK-Local＝チャットと同じ上限・PC の AI は数えない）
-    if (route.kind !== 'pc') {
-        const tokens = quota.extractTokenUsage(route.provider, res.data.raw);
-        quota.incrementUsage(route.botId, tokens).then((r) => {
-            if (r && r.dailyCrossed) quota.notifyQuotaThreshold(route.botId, 'daily', r.dailyCrossed, r.state);
-            if (r && r.monthlyCrossed) quota.notifyQuotaThreshold(route.botId, 'monthly', r.monthlyCrossed, r.state);
-        }).catch((e) => console.error('[board] own AI usage —', e && e.message ? e.message : e));
-    }
     if (typeof res.data.text !== 'string' || !res.data.text.trim()) throw new OwnAiError('EMPTY', 'このボットの AI が空の答えを返しました。');
     return { text: res.data.text, ms: Date.now() - started };
 }
 
+/** 試験用: 返っていない呼び出しの数を忘れる */
+function resetForTest() { inFlight.clear(); }
+
 module.exports = {
     OWN_TIMEOUT_MS, AI_LABELS, OwnAiError, errorKind,
-    ownKind, ownInfo, needsConsent, labelOf, routeFor, reachable, writeOwn, cloudCall,
-    setTestHooks
+    ownKind, ownInfo, needsConsent, labelOf, routeFor, reachable, busy, chatState, writeOwn, cloudCall,
+    setTestHooks, resetForTest, IN_FLIGHT_STALE_MS
 };

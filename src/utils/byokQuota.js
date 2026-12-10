@@ -70,6 +70,30 @@ function extractTokenUsage(provider, raw) {
     }
 }
 
+// ---- 入力の分だけ（相談した回答の 1 回目の見積もり用・chat.js・差分レビュー D1C-M1）----
+// 1 回目の生成は札を読んだ所で止める＝使用量が届かない上流がある。2 回目の入力（土台は同じ・相談の層だけ違う）を 1 回目の入力の見積もりに使う
+function extractPromptTokens(provider, raw) {
+    if (!raw || typeof raw !== 'object') return 0;
+    try {
+        const n = provider === 'google' ? raw.usageMetadata?.promptTokenCount
+            : provider === 'anthropic' ? raw.usage?.input_tokens
+                : raw.usage?.prompt_tokens;
+        return Number.isFinite(n) && n > 0 ? n : 0;
+    } catch (e) {
+        return 0;
+    }
+}
+
+// 上流の数が 1 つも無いときの見積もり（相談先が全部話した回＝2 回目の生成が無い）: 1 文字 1 トークン。
+// 日本語は 1 字 1 トークン前後・英数字は 4 字で 1 トークンほど＝多めに数える側（上限は店主の財布の安全弁）
+function estimatePromptTokens(systemPrompt, messages) {
+    let chars = typeof systemPrompt === 'string' ? systemPrompt.length : 0;
+    for (const m of Array.isArray(messages) ? messages : []) {
+        if (m && typeof m.content === 'string') chars += m.content.length;
+    }
+    return chars;
+}
+
 // ---- 期間判定 + リセット ----
 // 現在の bots レコードを引いて、period が古ければカウンタと notified フラグをリセットしたうえで状態を返す
 async function loadAndRollover(botId) {
@@ -228,6 +252,8 @@ module.exports = {
     DEFAULT_DAILY_LIMIT,
     DEFAULT_MONTHLY_LIMIT,
     extractTokenUsage,
+    extractPromptTokens,
+    estimatePromptTokens,
     checkQuota,
     incrementUsage,
     notifyQuotaThreshold,
