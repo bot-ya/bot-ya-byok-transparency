@@ -14,6 +14,12 @@
  *     distributed connector app).
  *   - What the server RECEIVES back: text chunks, and a final usage object
  *     (meta.raw) used only for the owner's quota tracking. The key never comes back.
+ *   - What a VISITOR sees when the relay fails (2026-12-17): the connector's error text is
+ *     written on the owner's machine (it can carry the provider's raw error — an organisation id,
+ *     the last characters of a key — and a hand-written client could send anything). The server
+ *     passes it to the visitor only when the WHOLE text matches one of a few fixed guidance
+ *     messages (visitorSafeError); anything else becomes one fixed sentence. The raw text stays
+ *     in the server log and on the owner's own connector window.
  *
  * Omitted from the original connectorHub.js:
  *   - WS server bootstrap / device-token authentication / keepalive & liveness
@@ -25,6 +31,27 @@
 // オーナーの接続アプリが未接続のとき、チャット/LINE に返す文言。
 // platform モデルへ勝手にフォールバックしない（オーナーが選んでいない AI へ繋がない）。
 const BYOK_LOCAL_OFFLINE_MESSAGE = 'このボットは現在オフラインです。AI への接続を担うオーナーの接続アプリが起動していない可能性があります。しばらくしてから、もう一度お試しください。';
+
+// --- コネクタ経由の失敗の文を、来訪者に見せてよい形にする（差分レビュー 2026-12 回 3 D3C-M2・M3）---
+// コネクタの err／res の error は、オーナーの PC が決める文字列（正規の接続アプリでも、上流＝クラウド・Ollama の生の文が入る＝
+// 組織 ID・鍵の末尾・PC の中のパス。同じ形の WebSocket の客を自分で書けば、何でも書ける）。来訪者の画面と応答には、下の表に
+// 当たる決まった案内文だけを通し、ほかは決まり文にする（生の文はサーバーのログと、オーナーの PC の接続アプリの画面に出る）。
+// 表は「文の全体」で合わせる（前後に何かを足した文は通さない）・長さを先に見る。
+const CONNECTOR_FALLBACK_MESSAGE = 'このボットの AI から応答を受け取れませんでした。しばらくしてからもう一度お試しください。';
+const VISITOR_SAFE_MAX = 160;
+const CONNECTOR_PREFIX_RE = /^(?:BYOM|BYOK-Local) connector: /;
+const VISITOR_SAFE_PATTERNS = [
+    /^コネクタが接続されていません（オーナーのマシンがオフライン）$/,
+    /^コネクタ応答タイムアウト（\d{1,5}秒）$/,
+    /^このマシンに (?:google|openai|anthropic|grok|deepseek|qwen) の API キーが保存されていません。管理画面の BYOK タブでキーを保存してください。$/,
+    /^このマシンのクラウド中継レート上限（\d{1,5}回\/分）に達しました。少し待ってから再度お試しください。$/,
+    /^AI からの応答が途中で止まりました。もう一度お試しください。$/ // コネクタ 1.3.0〜（見張りが切ったとき）
+];
+function visitorSafeError(text) {
+    if (typeof text !== 'string' || text.length > VISITOR_SAFE_MAX) return CONNECTOR_FALLBACK_MESSAGE;
+    const s = text.replace(CONNECTOR_PREFIX_RE, '');
+    return VISITOR_SAFE_PATTERNS.some((re) => re.test(s)) ? s : CONNECTOR_FALLBACK_MESSAGE;
+}
 
 // ==========================================================================
 // BYOK-Local（完全ローカル鍵）: クラウドチャットのコネクタ中継
@@ -92,7 +119,8 @@ async function callCloudViaConnector(ownerId, provider, model, messages, systemP
         FIRST_RESPONSE_TIMEOUT_MS
     );
     if (!res.ok) {
-        return { status: 502, data: { text: null, error: { message: `BYOK-Local connector: ${res.error}` }, raw: null } };
+        // connector: true＝chat.js は、この結果の文を来訪者へそのまま返さない（visitorSafeError を通す）
+        return { status: 502, connector: true, data: { text: null, error: { message: `BYOK-Local connector: ${res.error}` }, raw: null } };
     }
     const data = res.data || {};
     return { status: 200, data: { text: data.text || null, raw: data.raw || null, error: null } };
@@ -117,5 +145,7 @@ function streamCloudViaConnector(ownerId, provider, model, messages, systemPromp
 module.exports = {
     callCloudViaConnector,
     streamCloudViaConnector,
-    BYOK_LOCAL_OFFLINE_MESSAGE
+    BYOK_LOCAL_OFFLINE_MESSAGE,
+    visitorSafeError,
+    CONNECTOR_FALLBACK_MESSAGE
 };

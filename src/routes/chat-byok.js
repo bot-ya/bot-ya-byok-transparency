@@ -25,6 +25,9 @@
  *      2026-12-10). No key is ever passed between bots. See the note at the end.
  *   7. Chat activity mark (2026-12-10): while a chat is in progress the bot board does not use the
  *      same bot's own AI (the same key / the same PC) — see src/utils/chatActivity.js.
+ *   8. What a visitor sees when a BYOK-Local relay fails (2026-12-17): only a fixed guidance message.
+ *      The connector's error text is written on the owner's machine, so it is no longer passed on
+ *      as it is — see visitorSafeError in src/utils/connectorHub-cloud.js and the note at the end.
  *
  * Omitted from the original chat.js:
  *   - origin allowlist / domain check
@@ -41,7 +44,7 @@ const router = express.Router();
 const { loadClientsConfig } = require('../utils/config');
 const { callGeminiAPI, callGrokAPI, callChatGPTAPI, callClaudeAPI, callDeepSeekAPI, callQwenAPI, getBotQueue, resolveAiRouting } = require('../utils/ai');
 const { decrypt } = require('../utils/crypto');
-const { isConnectorOnline, callCloudViaConnector, BYOK_LOCAL_OFFLINE_MESSAGE } = require('../utils/connectorHub');
+const { isConnectorOnline, callCloudViaConnector, BYOK_LOCAL_OFFLINE_MESSAGE, visitorSafeError } = require('../utils/connectorHub');
 const {
     checkQuota,
     incrementUsage,
@@ -248,6 +251,13 @@ router.post('/api/chat', async (req, res, next) => {
         }
 
         if (apiResult.status !== 200) {
+            // A failure that came through the connector (BYOK-Local; connectorHub marks it with
+            // connector: true): the text was written on the owner's machine. The visitor gets a fixed
+            // guidance message only, and always a 502 (2026-12-17). The raw text goes to the server log.
+            if (apiResult.connector) {
+                console.error("Connector Error:", JSON.stringify(scrubProviderError(apiResult.data)));
+                return res.status(502).json({ error: { message: visitorSafeError(apiResult.data?.error?.message) } });
+            }
             // Upstream error payload is forwarded AFTER key-shape scrubbing (see
             // scrubProviderError above) — no longer trusting providers to keep key
             // values out of error payloads. See README.md "Security design choices".
@@ -436,6 +446,19 @@ router.post('/api/chat', async (req, res, next) => {
 //                        if (client.gone) return;
 //                        ...
 //                    }
+/*
+ * ---- [chat.js] What a visitor sees when a streaming BYOK-Local relay fails (2026-12-17) ----
+ *
+ * Until 2026-12-17 the connector's error text was written to the visitor's stream as it was. That
+ * text is produced on the owner's machine: the official connector puts the provider's raw error in
+ * it (which can name the owner's organisation or show the last characters of a key), and a
+ * hand-written client could send any text at all. Now it goes through visitorSafeError first:
+ */
+//                        console.error("Cloud Stream Error:", e);          // the raw text stays in the server log
+//                        const clientMsg = byokLocal
+//                            ? visitorSafeError(e && e.message)            // BYOK-Local: fixed guidance messages only
+//                            : "AIプロバイダーとの通信中にエラーが発生しました。しばらくしてから再度お試しください。"; // server custody: always this sentence
+//                        res.write(`data: ${JSON.stringify({ error: clientMsg })}\n\n`);
 /*
  * A consult request to a partner bot is an ordinary /api/chat request inside this server. So when
  * the asking side cuts it, a BYOK partner's usage is counted in the same way (before, a partner's
