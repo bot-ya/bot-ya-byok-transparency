@@ -20,6 +20,12 @@
  *     passes it to the visitor only when the WHOLE text matches one of a few fixed guidance
  *     messages (visitorSafeError); anything else becomes one fixed sentence. The raw text stays
  *     in the server log and on the owner's own connector window.
+ *   - What the server ACCEPTS as reply text (2026-12-17): strings only (connectorText). A text
+ *     chunk or a final text that is an object, a number or an array is not passed on to the
+ *     visitor (the stream relay applies the same rule to each chunk). When the connector reports
+ *     a failure without an error text, the server builds the reason itself
+ *     (connectorFailureReason); it goes to the server log and through visitorSafeError, so a
+ *     visitor still sees only a fixed guidance message.
  *
  * Omitted from the original connectorHub.js:
  *   - WS server bootstrap / device-token authentication / keepalive & liveness
@@ -51,6 +57,26 @@ function visitorSafeError(text) {
     if (typeof text !== 'string' || text.length > VISITOR_SAFE_MAX) return CONNECTOR_FALLBACK_MESSAGE;
     const s = text.replace(CONNECTOR_PREFIX_RE, '');
     return VISITOR_SAFE_PATTERNS.some((re) => re.test(s)) ? s : CONNECTOR_FALLBACK_MESSAGE;
+}
+
+// --- コネクタが送ってくる値の形（2026-12-17 差分レビュー 回 3 の束 4）---
+// 回答の文字は文字列だけを通す（D3C-L8）。chunk の data と res の content は、オーナーの PC が決める値＝オブジェクト・数・配列を
+// そのまま積むと、来訪者の応答に {"chunk":{"a":1}}／{"text":{…}} の形で載った（サーバーは落ちないが、画面が壊れる）。
+function connectorText(v) {
+    return typeof v === 'string' && v ? v : null;
+}
+// ストリームでない道で、コネクタが「失敗」と返したときの理由（D3C-L7）。接続アプリは、オーナーの PC の Ollama が 4xx／5xx を返すと
+// ok:false・status・data だけを返し、error を付けない＝以前はサーバーの記録が「BYOM connector: undefined」になり、原因（モデルが無い等）が
+// 消えていた。この文はログと来訪者向けの絞り込み（visitorSafeError）にだけ渡る＝来訪者には決まった案内文しか出ない。
+const CONNECTOR_REASON_MAX = 300;
+function connectorFailureReason(res) {
+    if (res && typeof res.error === 'string' && res.error) return res.error;
+    if (res && typeof res.status === 'number' && res.status >= 400) {
+        let body = '';
+        try { body = typeof res.data === 'string' ? res.data : (JSON.stringify(res.data) || ''); } catch (_) { body = ''; }
+        return `Ollama ${res.status}: ${body.slice(0, CONNECTOR_REASON_MAX)}`;
+    }
+    return '理由の無い失敗（接続アプリが error を返さなかった）';
 }
 
 // ==========================================================================
@@ -120,10 +146,10 @@ async function callCloudViaConnector(ownerId, provider, model, messages, systemP
     );
     if (!res.ok) {
         // connector: true＝chat.js は、この結果の文を来訪者へそのまま返さない（visitorSafeError を通す）
-        return { status: 502, connector: true, data: { text: null, error: { message: `BYOK-Local connector: ${res.error}` }, raw: null } };
+        return { status: 502, connector: true, data: { text: null, error: { message: `BYOK-Local connector: ${connectorFailureReason(res)}` }, raw: null } };
     }
     const data = res.data || {};
-    return { status: 200, data: { text: data.text || null, raw: data.raw || null, error: null } };
+    return { status: 200, data: { text: connectorText(data.text), raw: data.raw || null, error: null } };
 }
 
 // ストリーム版。返却形は utils/ai.js のクラウドストリームアダプターと同じ
@@ -147,5 +173,7 @@ module.exports = {
     streamCloudViaConnector,
     BYOK_LOCAL_OFFLINE_MESSAGE,
     visitorSafeError,
-    CONNECTOR_FALLBACK_MESSAGE
+    CONNECTOR_FALLBACK_MESSAGE,
+    connectorText,
+    connectorFailureReason
 };
